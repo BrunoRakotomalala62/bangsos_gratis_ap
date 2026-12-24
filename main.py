@@ -15,6 +15,7 @@ Lancement :
 import os
 import json
 import time
+import asyncio
 import threading
 from datetime import datetime, timezone
 from typing import Optional, List, Dict, Any
@@ -22,7 +23,7 @@ from typing import Optional, List, Dict, Any
 import httpx
 from fastapi import FastAPI, Query, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
 # ---------------------------------------------------------------------------
@@ -62,6 +63,17 @@ for _k in _raw_keys.split(","):
 KEY_COOLDOWN_SECONDS = int(os.getenv("KEY_COOLDOWN_SECONDS", "60"))  # pause d'une clé limitée (429)
 KEY_QUOTA_COOLDOWN_SECONDS = int(os.getenv("KEY_QUOTA_COOLDOWN_SECONDS", "3600"))  # clé sans quota (402)
 BANSOS_BASE_URL = os.getenv("BANSOS_BASE_URL", "https://bansos.gratis/v1").rstrip("/")
+
+# --- MODE DÉCOUPE (chunked) -------------------------------------------------
+# Les gros contenus (plusieurs pages d'exercices) rendent la réponse upstream
+# très longue → risque de dépasser maxDuration de Vercel. Ce mode fait UNE
+# requête upstream PAR IMAGE (en parallèle, concurrence limitée), puis
+# recombine toutes les réponses partielles en une réponse finale.
+CHUNK_CONCURRENCY = int(os.getenv("CHUNK_CONCURRENCY", "2"))       # appels upstream simultanés
+CHUNK_UPSTREAM_TIMEOUT = float(os.getenv("CHUNK_UPSTREAM_TIMEOUT", "90"))  # timeout par partie
+CHUNK_MAX_RETRIES = int(os.getenv("CHUNK_MAX_RETRIES", "2"))       # retries par partie
+PART_MAX_TOKENS = int(os.getenv("PART_MAX_TOKENS", "2500"))        # longueur max d'une partie
+MERGE_MAX_TOKENS = int(os.getenv("MERGE_MAX_TOKENS", "3000"))      # longueur max de la fusion
 DEFAULT_MODEL = os.getenv("DEFAULT_MODEL", "deepseek-v4.1-flash-1214")
 MAX_IMAGES = int(os.getenv("MAX_IMAGES", "6"))  # nombre max d'images par message
 MAX_HISTORY_MESSAGES = int(os.getenv("MAX_HISTORY_MESSAGES", "20"))  # 10 allers-retours
@@ -368,7 +380,9 @@ def keys_status() -> Dict[str, Any]:
 
 async def call_bansos(model: str, messages: List[Dict[str, Any]],
                       temperature: float = 0.7,
-                      max_tokens: Optional[int] = None) -> Dict[str, Any]:
+                      max_tokens: Optional[int] = None,
+                      timeout: Optional[float] = None,
+                      retries: Optional[int] = None) -> Dict[str, Any]:
     if not API_KEYS:
         raise HTTPException(
             status_code=500,
@@ -384,11 +398,13 @@ async def call_bansos(model: str, messages: List[Dict[str, Any]],
         payload["max_tokens"] = max_tokens
 
     url = f"{BANSOS_BASE_URL}/chat/completions"
+    eff_timeout = float(timeout) if timeout else UPSTREAM_TIMEOUT
+    eff_retries = int(retries) if retries else MAX_RETRIES
     last_error: Optional[str] = None
     only_rate_limited = True
     candidates: List[str] = []
 
-    async with httpx.AsyncClient(timeout=UPSTREAM_TIMEOUT) as client:
+    async with httpx.AsyncClient(timeout=eff_timeout) as client:
         for round_no in range(2):  # 2e passe uniquement si tout a été rate-limité
             candidates = _ordered_candidates()
             if not candidates:
@@ -403,7 +419,7 @@ async def call_bansos(model: str, messages: List[Dict[str, Any]],
                     "Content-Type": "application/json",
                 }
                 backoff = 2.0
-                for attempt in range(1, MAX_RETRIES + 1):
+                for attempt in range(1, eff_retries + 1):
                     try:
                         resp = await client.post(url, headers=headers, json=payload)
                         if resp.status_code == 200:
@@ -439,7 +455,7 @@ async def call_bansos(model: str, messages: List[Dict[str, Any]],
                             _record_key_event(key, "transient", f"HTTP {resp.status_code}")
                             last_error = f"HTTP {resp.status_code}: {str(detail)[:300]}"
                             only_rate_limited = False
-                            if attempt < MAX_RETRIES:
+                            if attempt < eff_retries:
                                 await _sleep(backoff)
                                 backoff *= 2
                                 continue
@@ -453,7 +469,7 @@ async def call_bansos(model: str, messages: List[Dict[str, Any]],
                         _record_key_event(key, "timeout", "timeout")
                         last_error = "Timeout vers Bansos (réponse trop lente)"
                         only_rate_limited = False
-                        if attempt < MAX_RETRIES:
+                        if attempt < eff_retries:
                             await _sleep(backoff)
                             backoff *= 2
                             continue
@@ -462,7 +478,7 @@ async def call_bansos(model: str, messages: List[Dict[str, Any]],
                         _record_key_event(key, "network", str(e)[:120])
                         last_error = str(e)
                         only_rate_limited = False
-                        if attempt < MAX_RETRIES:
+                        if attempt < eff_retries:
                             await _sleep(backoff)
                             backoff *= 2
                             continue
@@ -517,6 +533,7 @@ def root():
         "endpoints": {
             "prompt_seul": "GET /api/bansos?chat=Bonjour&model=gpt-6.2-sol&uid=123",
             "prompt_image": "GET /api/bansos?chat=Décrivez cette photo&model=gpt-6.2-sol&image_url=URL_IMAGE&uid=123",
+        "multi_images_decoupees": "POST /api/bansos/chunked {chat, model, uid, images:[URL1, URL2]} — une réponse par image puis recombinaison (flux NDJSON)",
             "liste_modeles": "GET /api/models",
             "historique": "GET /api/bansos/history?uid=123",
             "effacer": "DELETE /api/bansos?uid=123",
@@ -692,6 +709,179 @@ async def bansos_post(body: BansosPostBody):
         image_url=imgs or None,
         temperature=body.temperature,
         max_tokens=body.max_tokens,
+    )
+
+
+# --- Mode DÉCOUPE (chunked) : évite de dépasser maxDuration de Vercel -------
+#
+# Problème : avec plusieurs images volumineuses (ex. pages d'exercices), la
+# réponse upstream peut durer plus longtemps que la limite Vercel → la fonction
+# est tuée avant la fin.
+#
+# Solution : UNE requête upstream PAR IMAGE (envoyées EN PARALLÈLE avec une
+# concurrence limitée — la rotation de clés absorbe les appels simultanés),
+# puis une recombinaison finale en une seule réponse cohérente.
+#
+# Réponse : flux NDJSON (une ligne = un événement JSON) :
+#   {"type":"meta","parts":N,"images_count":N}
+#   {"type":"part","index":i,"total":N,"reply":"..."}          (dès qu'elle arrive)
+#   {"type":"part_error","index":i,"error":"..."}              (une partie échoue)
+#   {"type":"merged","reply":"réponse finale recombinée","usage":{...},"history_turns":T}
+# Le client lit le flux ligne par ligne ; la ligne "merged" porte le résultat final.
+
+
+def _ndjson(obj: Dict[str, Any]) -> str:
+    return json.dumps(obj, ensure_ascii=False) + "\n"
+
+
+@app.post("/api/bansos/chunked")
+async def bansos_chunked(body: BansosPostBody):
+    if body.model not in ALLOWED_MODELS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Modèle invalide '{body.model}'. Modèles valides : {', '.join(ALLOWED_MODELS)}",
+        )
+    if not body.chat or not body.chat.strip():
+        raise HTTPException(status_code=400, detail="Paramètre 'chat' vide.")
+    if not API_KEYS:
+        raise HTTPException(
+            status_code=500,
+            detail="Aucune clé API configurée (BANSOS_API_KEYS).",
+        )
+
+    uid = (body.uid or "default").strip()[:100] or "default"
+    imgs = [u for u in (body.images or []) if u and str(u).strip()]
+    if body.image_url and body.image_url.strip() and body.image_url not in imgs:
+        imgs.insert(0, body.image_url)
+    imgs = imgs[:MAX_IMAGES]
+    chat = body.chat.strip()
+
+    async def event_stream():
+        queue: asyncio.Queue = asyncio.Queue()
+
+        # Découpe : une partie par image (≥2 images) ; sinon une seule partie.
+        if len(imgs) >= 2:
+            parts: List[Dict[str, Any]] = [
+                {
+                    "prompt": (
+                        f"{chat}\n\n[IMPORTANT — Traite UNIQUEMENT l'image {i + 1}/{len(imgs)} "
+                        "jointe à cette requête. Ne parle pas des autres images, une autre "
+                        "requête s'en charge.]"
+                    ),
+                    "image": u,
+                }
+                for i, u in enumerate(imgs)
+            ]
+            strategy = "per-image"
+        else:
+            parts = [{"prompt": chat, "image": imgs[0] if imgs else None}]
+            strategy = "single"
+        n = len(parts)
+        await queue.put({
+            "type": "meta", "parts": n, "strategy": strategy,
+            "images_count": len(imgs), "concurrency": max(1, CHUNK_CONCURRENCY),
+        })
+
+        sem = asyncio.Semaphore(max(1, CHUNK_CONCURRENCY))
+        results: List[Optional[str]] = [None] * n
+        usages: List[Optional[Dict[str, Any]]] = [None] * n
+
+        async def worker(i: int) -> None:
+            async with sem:
+                p = parts[i]
+                content: Any = [{"type": "text", "text": p["prompt"]}]
+                if p["image"]:
+                    content.append({"type": "image_url", "image_url": {"url": p["image"]}})
+                try:
+                    r = await call_bansos(
+                        body.model,
+                        [{"role": "user", "content": content}],
+                        temperature=body.temperature,
+                        max_tokens=body.max_tokens or PART_MAX_TOKENS,
+                        timeout=CHUNK_UPSTREAM_TIMEOUT,
+                        retries=CHUNK_MAX_RETRIES,
+                    )
+                    reply = r["choices"][0]["message"]["content"]
+                    results[i] = reply
+                    usages[i] = r.get("usage") or None
+                    await queue.put({"type": "part", "index": i, "total": n, "reply": reply})
+                except Exception as e:
+                    detail = e.detail if isinstance(e, HTTPException) else str(e)
+                    await queue.put({
+                        "type": "part_error", "index": i, "total": n,
+                        "error": str(detail)[:300],
+                    })
+
+        async def finisher() -> None:
+            await asyncio.gather(*[asyncio.create_task(worker(i)) for i in range(n)])
+            good = [r for r in results if r]
+            merged: Optional[str] = None
+            merge_used = False
+            if len(good) == 1:
+                merged = good[0]
+            elif good:
+                merge_prompt = (
+                    "Fusionne les réponses partielles ci-dessous en UNE seule réponse finale, "
+                    "cohérente et bien structurée (titres, listes), sans répétitions et sans "
+                    "perdre aucune information. Donne directement la réponse finale, sans "
+                    "commenter la fusion.\n\n"
+                )
+                for i, r in enumerate(results):
+                    if r:
+                        merge_prompt += f"--- Réponse partielle {i + 1} ---\n{r}\n\n"
+                try:
+                    rm = await call_bansos(
+                        body.model,
+                        [{"role": "user", "content": merge_prompt}],
+                        temperature=0.3,
+                        max_tokens=body.max_tokens or MERGE_MAX_TOKENS,
+                        timeout=CHUNK_UPSTREAM_TIMEOUT,
+                        retries=CHUNK_MAX_RETRIES,
+                    )
+                    merged = rm["choices"][0]["message"]["content"]
+                    merge_used = True
+                except Exception as e:
+                    detail = e.detail if isinstance(e, HTTPException) else str(e)
+                    merged = "\n\n———\n\n".join(
+                        f"【Partie {i + 1}】\n{r}" for i, r in enumerate(results) if r
+                    )
+                    await queue.put({
+                        "type": "merge_fallback",
+                        "error": f"Fusion impossible ({str(detail)[:200]}) — parties concaténées.",
+                    })
+            if merged:
+                # Historique : 1 message user (texte + toutes les images) +
+                # 1 réponse finale → la conversation continue normalement via uid.
+                user_content: Any = [{"type": "text", "text": chat}]
+                for u in imgs:
+                    user_content.append({"type": "image_url", "image_url": {"url": u}})
+                turns = append_history(uid, {"role": "user", "content": user_content},
+                                       {"role": "assistant", "content": merged})
+                summed = {
+                    "prompt_tokens": sum((u or {}).get("prompt_tokens", 0) for u in usages),
+                    "completion_tokens": sum((u or {}).get("completion_tokens", 0) for u in usages),
+                    "total_tokens": sum((u or {}).get("total_tokens", 0) for u in usages),
+                }
+                await queue.put({
+                    "type": "merged", "reply": merged, "merge_used": merge_used,
+                    "parts_ok": len(good), "parts_total": n,
+                    "uid": uid, "history_turns": turns, "usage": summed,
+                })
+            else:
+                await queue.put({"type": "fatal", "error": "Toutes les parties ont échoué."})
+            await queue.put(None)
+
+        asyncio.create_task(finisher())
+        while True:
+            item = await queue.get()
+            if item is None:
+                break
+            yield _ndjson(item)
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="application/x-ndjson",
+        headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
     )
 
 
