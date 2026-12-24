@@ -1,0 +1,12 @@
+# Clé API — ne jamais committer (configurer BANSOS_API_KEY dans Vercel → Settings → Environment Variables)
+.env
+
+# Cache Python
+__pycache__/
+*.pyc
+
+# Historique local (éphémère sur Vercel)
+sessions.json
+
+# Vercel local
+.vercel
