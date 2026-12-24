@@ -254,6 +254,37 @@ avec `GET /api/keys` que le `count` correspond.
 
 ---
 
+## ✂️ Mode DÉCOUPE — images volumineuses (anti-timeout Vercel)
+
+Avec plusieurs images lourdes (pages d'exercices…), une seule requête upstream
+peut dépasser `maxDuration` de Vercel. L'endpoint **`POST /api/bansos/chunked`**
+résout cela :
+
+1. **Une requête upstream par image** (jusqu'à 6), envoyées **en parallèle**
+   (concurrence `CHUNK_CONCURRENCY`, défaut 2 — la rotation de clés absorbe)
+2. Chaque partie répond plus vite (une seule image à analyser, `PART_MAX_TOKENS`)
+3. **Recombinaison finale** : une requête de fusion produit UNE réponse
+   cohérente et structurée (repli : concaténation si la fusion échoue)
+4. Réponse en **flux NDJSON** : `meta` → `part` (dès qu'elle arrive) → `merged`
+
+```bash
+curl -N -X POST https://votre-api.vercel.app/api/bansos/chunked \
+  -H "Content-Type: application/json" \
+  -d '{"chat":"Résous les exercices","model":"gpt-6.2-sol","uid":"123",
+       "images":["https://…/page1.jpg","https://…/page2.jpg"]}'
+```
+
+Événements : `meta` (nb de parties) · `part` (réponse partielle) ·
+`part_error` (une partie échoue — les autres continuent) · `merged`
+(réponse finale + usage cumulé) · `fatal` (tout a échoué).
+
+L'historique `uid` reçoit le texte + toutes les images + la réponse finale :
+la conversation continue normalement après. `maxDuration` Vercel relevé à
+**300 s** (Fluid compute) ; chaque partie a son propre timeout/retry
+(`CHUNK_UPSTREAM_TIMEOUT=90`, `CHUNK_MAX_RETRIES=2`).
+
+---
+
 ## ▲ Déploiement sur Vercel
 
 Le projet est prêt pour Vercel (`vercel.json` + `api/index.py`).
