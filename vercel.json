@@ -5,12 +5,6 @@
       "maxDuration": 60
     }
   },
-  "rewrites": [
-    {
-      "source": "/(.*)",
-      "destination": "/api/index"
-    }
-  ],
   "headers": [
     {
       "source": "/api/(.*)",
