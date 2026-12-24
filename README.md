@@ -62,7 +62,30 @@ GET /api/bansos?chat=Décrivez bien cette photo&model=gpt-6.2-sol&image_url=URL_
 curl "http://localhost:8000/api/bansos?chat=D%C3%A9crivez%20bien%20cette%20photo&model=gpt-6.2-sol&image_url=https://picsum.photos/id/1015/400/300&uid=123"
 ```
 
-L'image est envoyée au modèle au format vision OpenAI (`image_url`). L'historique de la conversation basée sur l'image est conservé via le même `uid`.
+### 2bis) Prompt + PLUSIEURS images (multi-pages, exercices…)
+
+Le paramètre `image_url` est **répétable** (jusqu'à 6 images par message) :
+
+```
+GET /api/bansos?chat=Résous les exercices des deux pages&model=gpt-6.2-sol&image_url=URL_PAGE_1&image_url=URL_PAGE_2&uid=123
+```
+
+En POST, utilisez le tableau `images` (URLs http(s) **ou** data URLs base64 —
+images locales) :
+
+```bash
+curl -X POST http://localhost:8000/api/bansos -H "Content-Type: application/json" -d '{
+  "chat": "Corrige les exercices des deux pages",
+  "model": "gpt-6.2-sol",
+  "images": ["https://exemple.com/page1.jpg", "https://exemple.com/page2.jpg"],
+  "uid": "123"
+}'
+```
+
+Les images sont envoyées au modèle au format vision OpenAI (une part
+`image_url` par image). La réponse inclut `images_count`. Toutes les images du
+message restent dans l'historique : la conversation basée sur les images
+continue via le même `uid`. Limite configurable : `MAX_IMAGES` (défaut 6).
 
 ### 3) Conversation continue avec `uid`
 
@@ -90,7 +113,7 @@ GET /api/bansos?chat=Quel est mon prénom ?&model=gpt-6.2-sol&uid=123
 | `chat` | ✅ oui | — | Votre prompt / message |
 | `model` | non | `deepseek-v4.1-flash-1214` | Modèle à utiliser (voir liste) |
 | `uid` | non | `default` | Identifiant de conversation |
-| `image_url` | non | — | URL publique d'une image |
+| `image_url` | non | — | URL d'image — **répétable** (multi-pages) ; http(s) ou data URL |
 | `temperature` | non | `0.7` | Créativité (0.0 – 2.0) |
 | `max_tokens` | non | — | Longueur max de la réponse |
 

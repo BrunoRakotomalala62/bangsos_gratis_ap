@@ -48,6 +48,7 @@ _load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
 BANSOS_API_KEY = os.getenv("BANSOS_API_KEY", "")
 BANSOS_BASE_URL = os.getenv("BANSOS_BASE_URL", "https://bansos.gratis/v1").rstrip("/")
 DEFAULT_MODEL = os.getenv("DEFAULT_MODEL", "deepseek-v4.1-flash-1214")
+MAX_IMAGES = int(os.getenv("MAX_IMAGES", "6"))  # nombre max d'images par message
 MAX_HISTORY_MESSAGES = int(os.getenv("MAX_HISTORY_MESSAGES", "20"))  # 10 allers-retours
 UPSTREAM_TIMEOUT = float(os.getenv("UPSTREAM_TIMEOUT", "120"))
 MAX_RETRIES = int(os.getenv("MAX_RETRIES", "4"))
@@ -410,7 +411,7 @@ async def bansos_get(
     chat: str = Query(..., description="Votre prompt / message", min_length=1),
     model: str = Query(DEFAULT_MODEL, description="Modèle à utiliser"),
     uid: str = Query("default", description="Identifiant de conversation (continuité)"),
-    image_url: Optional[str] = Query(None, description="URL d'une image (optionnel)"),
+    image_url: Optional[List[str]] = Query(None, description="URL(s) d'image (optionnel — répétable pour plusieurs images : &image_url=A&image_url=B)"),
     temperature: float = Query(0.7, ge=0.0, le=2.0),
     max_tokens: Optional[int] = Query(None, ge=1, le=8192),
 ):
@@ -420,6 +421,7 @@ async def bansos_get(
     Exemples :
       /api/bansos?chat=Bonjour comment ça va ?&model=gpt-6.2-sol&uid=123
       /api/bansos?chat=Décrivez cette photo&model=gpt-6.2-sol&image_url=https://...&uid=123
+      /api/bansos?chat=Compare ces deux pages d'exercices&model=gpt-6.2-sol&image_url=https://.../page1.jpg&image_url=https://.../page2.jpg&uid=123
     """
     if model not in ALLOWED_MODELS:
         raise HTTPException(
@@ -433,12 +435,13 @@ async def bansos_get(
 
     history = get_history(uid)
 
-    # Construire le message utilisateur (texte seul ou texte + image)
-    if image_url:
-        user_content: Any = [
-            {"type": "text", "text": chat},
-            {"type": "image_url", "image_url": {"url": image_url}},
-        ]
+    # Construire le message utilisateur (texte seul ou texte + N images).
+    # URLs http(s) et data:URL (base64) acceptées — format vision OpenAI.
+    imgs = [u.strip() for u in (image_url or []) if u and u.strip()][:MAX_IMAGES]
+    if imgs:
+        user_content: Any = [{"type": "text", "text": chat}]
+        for u in imgs:
+            user_content.append({"type": "image_url", "image_url": {"url": u}})
     else:
         user_content = chat
 
@@ -462,7 +465,8 @@ async def bansos_get(
         "reply": reply,
         "usage": result.get("usage"),
         "history_turns": turns,
-        "has_image": bool(image_url),
+        "has_image": bool(imgs),
+        "images_count": len(imgs),
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
 
@@ -498,18 +502,23 @@ class BansosPostBody(BaseModel):
     chat: str
     model: str = DEFAULT_MODEL
     uid: str = "default"
-    image_url: Optional[str] = None
+    image_url: Optional[str] = None        # compat : une seule image
+    images: Optional[List[str]] = None     # multi-images (http(s) ou data:URL)
     temperature: float = 0.7
     max_tokens: Optional[int] = None
 
 
 @app.post("/api/bansos")
 async def bansos_post(body: BansosPostBody):
+    # Fusion sans doublon : image_url (compat) + images (multi).
+    imgs = [u for u in (body.images or []) if u and str(u).strip()]
+    if body.image_url and body.image_url.strip() and body.image_url not in imgs:
+        imgs.insert(0, body.image_url)
     return await bansos_get(
         chat=body.chat,
         model=body.model,
         uid=body.uid,
-        image_url=body.image_url,
+        image_url=imgs or None,
         temperature=body.temperature,
         max_tokens=body.max_tokens,
     )
