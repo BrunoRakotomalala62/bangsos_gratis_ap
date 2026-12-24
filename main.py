@@ -46,6 +46,21 @@ def _load_dotenv(path: str = ".env") -> None:
 _load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
 
 BANSOS_API_KEY = os.getenv("BANSOS_API_KEY", "")
+# --- ROTATION MULTI-CLÉS ---------------------------------------------------
+# BANSOS_API_KEYS = liste de clés séparées par des virgules (prioritaire sur
+# BANSOS_API_KEY, conservée pour compatibilité). Chaque requête part avec la
+# clé suivante (round-robin) ; en cas de clé saturée (429), invalide (401/403)
+# ou sans quota (402), l'appel bascule automatiquement sur la clé suivante.
+_raw_keys = os.getenv("BANSOS_API_KEYS", "") or BANSOS_API_KEY
+_seen_keys: set = set()
+API_KEYS: List[str] = []
+for _k in _raw_keys.split(","):
+    _k = _k.strip()
+    if _k and _k not in _seen_keys:
+        _seen_keys.add(_k)
+        API_KEYS.append(_k)
+KEY_COOLDOWN_SECONDS = int(os.getenv("KEY_COOLDOWN_SECONDS", "60"))  # pause d'une clé limitée (429)
+KEY_QUOTA_COOLDOWN_SECONDS = int(os.getenv("KEY_QUOTA_COOLDOWN_SECONDS", "3600"))  # clé sans quota (402)
 BANSOS_BASE_URL = os.getenv("BANSOS_BASE_URL", "https://bansos.gratis/v1").rstrip("/")
 DEFAULT_MODEL = os.getenv("DEFAULT_MODEL", "deepseek-v4.1-flash-1214")
 MAX_IMAGES = int(os.getenv("MAX_IMAGES", "6"))  # nombre max d'images par message
@@ -250,17 +265,115 @@ def clear_history(uid: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Appel vers l'API Bansos (avec retry sur 503/429)
+# Appel vers l'API Bansos — ROTATION MULTI-CLÉS (round-robin + failover)
 # ---------------------------------------------------------------------------
+# - Round-robin : chaque requête démarre avec la clé suivante → débit réparti
+#   (N clés = ~N × 20 RPM au lieu de 20 RPM avec une seule clé).
+# - Failover : clé saturée (429 → cooldown court), invalide (401/403 → retirée),
+#   quota épuisé (402 → cooldown long) → l'appel continue avec la clé suivante.
+# - Erreurs transitoires (503 file saturée, timeout) → retries sur la même clé,
+#   puis clé suivante si la panne persiste.
+
+_keys_state_lock = threading.Lock()
+_rr_index = 0                          # pointeur round-robin
+_key_cooldown: Dict[str, float] = {}   # clé → timestamp de fin de cooldown
+_key_dead: Dict[str, str] = {}         # clé → raison (401/403)
+_key_stats: Dict[str, Dict[str, Any]] = {}
+
+
+def _mask_key(key: str) -> str:
+    return f"{key[:8]}…{key[-4:]}" if len(key) > 14 else "clé"
+
+
+def _record_key_event(key: str, event: str, detail: str = "") -> None:
+    with _keys_state_lock:
+        st = _key_stats.setdefault(key, {
+            "requests": 0, "success": 0, "failures": 0,
+            "last_used": None, "last_error": "",
+        })
+        st["requests"] += 1
+        if event == "success":
+            st["success"] += 1
+            st["last_used"] = time.time()
+            st["last_error"] = ""
+        else:
+            st["failures"] += 1
+            st["last_error"] = f"{event}: {detail}" if detail else event
+
+
+def _advance_rr(key: str) -> None:
+    global _rr_index
+    with _keys_state_lock:
+        if key in API_KEYS:
+            _rr_index = (API_KEYS.index(key) + 1) % len(API_KEYS)
+
+
+def _set_cooldown(key: str, seconds: Optional[int] = None) -> None:
+    with _keys_state_lock:
+        _key_cooldown[key] = time.time() + (
+            seconds if seconds is not None else KEY_COOLDOWN_SECONDS
+        )
+
+
+def _mark_dead(key: str, reason: str) -> None:
+    with _keys_state_lock:
+        _key_dead[key] = reason
+        _key_cooldown.pop(key, None)
+
+
+def _ordered_candidates() -> List[str]:
+    """Clés utilisables ordonnées round-robin. Les clés en cooldown passent en
+    DERNIER (elles restent tentées si aucune clé saine n'est disponible)."""
+    now = time.time()
+    with _keys_state_lock:
+        ready: List[str] = []
+        cooling: List[str] = []
+        for i in range(len(API_KEYS)):
+            k = API_KEYS[(_rr_index + i) % len(API_KEYS)]
+            if k in _key_dead:
+                continue
+            (cooling if _key_cooldown.get(k, 0) > now else ready).append(k)
+        return ready + cooling
+
+
+def keys_status() -> Dict[str, Any]:
+    """État de chaque clé (clés masquées) — exposé via GET /api/keys."""
+    now = time.time()
+    with _keys_state_lock:
+        keys = []
+        for k in API_KEYS:
+            st = _key_stats.get(k, {})
+            cd = _key_cooldown.get(k, 0)
+            keys.append({
+                "key": _mask_key(k),
+                "status": "dead" if k in _key_dead
+                          else ("cooldown" if cd > now else "active"),
+                "reason": _key_dead.get(k) or "",
+                "cooldown_seconds_left": max(0, int(cd - now)) if cd > now else 0,
+                "requests": st.get("requests", 0),
+                "success": st.get("success", 0),
+                "failures": st.get("failures", 0),
+                "last_error": st.get("last_error", ""),
+            })
+        return {
+            "rotation": "round-robin + failover",
+            "count": len(API_KEYS),
+            "active": sum(1 for x in keys if x["status"] == "active"),
+            "cooldown": sum(1 for x in keys if x["status"] == "cooldown"),
+            "dead": sum(1 for x in keys if x["status"] == "dead"),
+            "cooldown_seconds": KEY_COOLDOWN_SECONDS,
+            "keys": keys,
+        }
+
 
 async def call_bansos(model: str, messages: List[Dict[str, Any]],
                       temperature: float = 0.7,
                       max_tokens: Optional[int] = None) -> Dict[str, Any]:
-    if not BANSOS_API_KEY:
+    if not API_KEYS:
         raise HTTPException(
             status_code=500,
-            detail="BANSOS_API_KEY non configurée. Ajoutez-la dans .env (local) "
-                   "ou dans les variables d'environnement (Vercel → Settings → Environment Variables).",
+            detail="Aucune clé API configurée. Ajoutez BANSOS_API_KEYS (clés séparées par des "
+                   "virgules) dans .env (local) ou dans les variables d'environnement (Vercel).",
         )
     payload: Dict[str, Any] = {
         "model": model,
@@ -270,58 +383,101 @@ async def call_bansos(model: str, messages: List[Dict[str, Any]],
     if max_tokens:
         payload["max_tokens"] = max_tokens
 
-    headers = {
-        "Authorization": f"Bearer {BANSOS_API_KEY}",
-        "Content-Type": "application/json",
-    }
     url = f"{BANSOS_BASE_URL}/chat/completions"
-
     last_error: Optional[str] = None
-    backoff = 2.0
+    only_rate_limited = True
+    candidates: List[str] = []
 
     async with httpx.AsyncClient(timeout=UPSTREAM_TIMEOUT) as client:
-        for attempt in range(1, MAX_RETRIES + 1):
-            try:
-                resp = await client.post(url, headers=headers, json=payload)
-                if resp.status_code == 200:
-                    return resp.json()
-                # Erreurs transitoires : file pleine / rate limit -> retry
-                if resp.status_code in (429, 500, 502, 503, 504):
+        for round_no in range(2):  # 2e passe uniquement si tout a été rate-limité
+            candidates = _ordered_candidates()
+            if not candidates:
+                raise HTTPException(
+                    status_code=502,
+                    detail="Aucune clé API disponible (toutes rejetées : invalides). "
+                           "Mettez à jour BANSOS_API_KEYS puis redéployez.",
+                )
+            for key in candidates:
+                headers = {
+                    "Authorization": f"Bearer {key}",
+                    "Content-Type": "application/json",
+                }
+                backoff = 2.0
+                for attempt in range(1, MAX_RETRIES + 1):
                     try:
-                        detail = resp.json()
-                    except Exception:
-                        detail = resp.text[:500]
-                    last_error = f"HTTP {resp.status_code}: {detail}"
-                    if attempt < MAX_RETRIES:
-                        await _sleep(backoff)
-                        backoff *= 2
-                        continue
-                    raise HTTPException(status_code=502, detail=f"Bansos occupé après {MAX_RETRIES} tentatives. {last_error}")
-                # Erreur non transitoire (400, 401, 404...)
-                try:
-                    detail = resp.json()
-                except Exception:
-                    detail = resp.text[:500]
-                raise HTTPException(status_code=resp.status_code,
-                                    detail=f"Erreur Bansos: {detail}")
-            except HTTPException:
-                raise
-            except httpx.TimeoutException:
-                last_error = "Timeout vers Bansos (réponse trop lente)"
-                if attempt < MAX_RETRIES:
-                    await _sleep(backoff)
-                    backoff *= 2
-                    continue
-                raise HTTPException(status_code=504, detail=last_error)
-            except Exception as e:  # réseau, etc.
-                last_error = str(e)
-                if attempt < MAX_RETRIES:
-                    await _sleep(backoff)
-                    backoff *= 2
-                    continue
-                raise HTTPException(status_code=502, detail=f"Erreur réseau Bansos: {last_error}")
+                        resp = await client.post(url, headers=headers, json=payload)
+                        if resp.status_code == 200:
+                            _record_key_event(key, "success")
+                            _advance_rr(key)
+                            return resp.json()
+                        try:
+                            detail = resp.json()
+                        except Exception:
+                            detail = resp.text[:500]
+                        # Clé invalide/bannie → retirée définitivement, clé suivante
+                        if resp.status_code in (401, 403):
+                            _mark_dead(key, f"HTTP {resp.status_code}")
+                            _record_key_event(key, "auth", f"HTTP {resp.status_code}")
+                            last_error = f"HTTP {resp.status_code}: {str(detail)[:300]}"
+                            only_rate_limited = False
+                            break
+                        # Quota épuisé → longue pause pour cette clé, clé suivante
+                        if resp.status_code == 402:
+                            _set_cooldown(key, KEY_QUOTA_COOLDOWN_SECONDS)
+                            _record_key_event(key, "quota", "HTTP 402")
+                            last_error = f"HTTP 402 (quota épuisé): {str(detail)[:300]}"
+                            only_rate_limited = False
+                            break
+                        # Rate limit → cooldown court puis CLÉ SUIVANTE immédiatement
+                        if resp.status_code == 429:
+                            _set_cooldown(key)
+                            _record_key_event(key, "rate_limit", "HTTP 429")
+                            last_error = f"HTTP 429 (rate limit): {str(detail)[:300]}"
+                            break
+                        # Erreurs transitoires (file saturée, 5xx) → retry même clé
+                        if resp.status_code in (500, 502, 503, 504):
+                            _record_key_event(key, "transient", f"HTTP {resp.status_code}")
+                            last_error = f"HTTP {resp.status_code}: {str(detail)[:300]}"
+                            only_rate_limited = False
+                            if attempt < MAX_RETRIES:
+                                await _sleep(backoff)
+                                backoff *= 2
+                                continue
+                            break  # clé suivante
+                        # Erreur non transitoire (400, 404…) : la requête est en cause
+                        raise HTTPException(status_code=resp.status_code,
+                                            detail=f"Erreur Bansos: {detail}")
+                    except HTTPException:
+                        raise
+                    except httpx.TimeoutException:
+                        _record_key_event(key, "timeout", "timeout")
+                        last_error = "Timeout vers Bansos (réponse trop lente)"
+                        only_rate_limited = False
+                        if attempt < MAX_RETRIES:
+                            await _sleep(backoff)
+                            backoff *= 2
+                            continue
+                        break  # clé suivante
+                    except Exception as e:
+                        _record_key_event(key, "network", str(e)[:120])
+                        last_error = str(e)
+                        only_rate_limited = False
+                        if attempt < MAX_RETRIES:
+                            await _sleep(backoff)
+                            backoff *= 2
+                            continue
+                        break  # clé suivante
+            if round_no == 0 and only_rate_limited and last_error:
+                await _sleep(5)  # toutes les clés limitées : courte pause puis 2e passe
+                continue
+            break
 
-    raise HTTPException(status_code=502, detail=f"Échec Bansos: {last_error}")
+    raise HTTPException(
+        status_code=429 if only_rate_limited else 502,
+        detail=(f"Bansos rate limit atteint sur {len(API_KEYS)} clé(s). Attendez quelques secondes."
+                if only_rate_limited else
+                f"Échec Bansos après rotation sur {len(candidates)} clé(s). {last_error}"),
+    )
 
 
 async def _sleep(seconds: float) -> None:
@@ -357,6 +513,7 @@ def root():
         "default_model": DEFAULT_MODEL,
         "models_count": len(ALLOWED_MODELS),
         "storage": storage_backend(),
+        "api_keys": len(API_KEYS),
         "endpoints": {
             "prompt_seul": "GET /api/bansos?chat=Bonjour&model=gpt-6.2-sol&uid=123",
             "prompt_image": "GET /api/bansos?chat=Décrivez cette photo&model=gpt-6.2-sol&image_url=URL_IMAGE&uid=123",
@@ -371,11 +528,25 @@ def root():
 
 @app.get("/api/health")
 def health():
+    ks = keys_status()
     return {
         "status": "ok",
         "time": datetime.now(timezone.utc).isoformat(),
         "storage": storage_backend(),
+        "api_keys": {
+            "count": ks["count"],
+            "active": ks["active"],
+            "cooldown": ks["cooldown"],
+            "dead": ks["dead"],
+            "rotation": ks["rotation"],
+        },
     }
+
+
+@app.get("/api/keys")
+def api_keys():
+    """État de la rotation des clés API (clés masquées : début…fin)."""
+    return keys_status()
 
 
 @app.get("/api/models")

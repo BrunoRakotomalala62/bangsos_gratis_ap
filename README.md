@@ -216,6 +216,44 @@ Puis `GET /api/health` → `"storage": "redis (Vercel KV / Upstash)"`.
 
 ---
 
+## 🔑 Rotation de clés API (multi-clés)
+
+Plusieurs clés Bansos = débit multiplié et résilience. Renseignez simplement :
+
+```bash
+BANSOS_API_KEYS=sk-cle-1,sk-cle-2,sk-cle-3
+```
+
+(`BANSOS_API_KEY` reste supportée pour compatibilité — une seule clé.)
+
+### Comportement
+
+| Stratégie | Détail |
+|-----------|--------|
+| **Round-robin** | Chaque requête démarre avec la clé suivante → débit réparti : **N clés ≈ N × 20 RPM** |
+| **Failover 429** | Clé limitée → mise en pause (`KEY_COOLDOWN_SECONDS`, déf. 60 s) → l'appel **continue avec la clé suivante** sans erreur |
+| **Failover 401/403** | Clé invalide → retirée définitivement du tour → l'appel continue avec les autres |
+| **Failover 402** | Clé sans quota → longue pause (`KEY_QUOTA_COOLDOWN_SECONDS`, déf. 1 h) → l'appel continue |
+| **Erreurs transitoires** (503 file, timeout) | Retries sur la même clé (backoff), puis clé suivante si la panne persiste |
+| **Toutes les clés limitées** | Pause de 5 s puis une 2e passe avant d'admettre l'échec (HTTP 429 clair) |
+
+La continuité des conversations (`uid`) est **indépendante de la clé utilisée** :
+l'historique est stocké côté wrapper, pas chez Bansos.
+
+### Surveillance
+
+- `GET /api/keys` — état détaillé de chaque clé (masquée `sk-xxxx…xxxx`) :
+  statut `active` / `cooldown` / `dead`, requêtes, succès, échecs, dernière erreur
+- `GET /api/health` — résumé : `{"api_keys": {"count": 2, "active": 2, "cooldown": 0, "dead": 0}}`
+
+### Sur Vercel
+
+Ajoutez la variable **`BANSOS_API_KEYS`** (toutes les clés, séparées par des
+virgules) dans **Settings → Environment Variables**, puis redéployez. Vérifiez
+avec `GET /api/keys` que le `count` correspond.
+
+---
+
 ## ▲ Déploiement sur Vercel
 
 Le projet est prêt pour Vercel (`vercel.json` + `api/index.py`).
