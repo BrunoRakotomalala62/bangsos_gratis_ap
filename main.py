@@ -1,10 +1,15 @@
 """
-Bansos API — Wrapper REST (GET) autour de https://bansos.gratis/v1
+Bansos API — Wrapper REST (GET) autour de FreeModel (https://freemodel.in/v1)
+
+Remplace l'ancien upstream Bansos/Malibu : tous les appels partent maintenant
+chez FreeModel, avec rotation multi-clés FREEMODEL_API_KEYS.
+Les routes publiques restent /api/bansos* pour compatibilité avec les clients.
 
 Endpoints principaux :
   GET /api/bansos?chat=...&model=...&uid=123
   GET /api/bansos?chat=...&model=...&image_url=URL&uid=123
-  GET /api/models
+  GET /api/models                  (tous les modèles chat FreeModel)
+  GET /api/models/images           (modèles qui répondent aux images = vision)
   GET /api/bansos/history?uid=123
   DELETE /api/bansos?uid=123
 
@@ -47,22 +52,33 @@ def _load_dotenv(path: str = ".env") -> None:
 _load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
 
 BANSOS_API_KEY = os.getenv("BANSOS_API_KEY", "")
-# --- ROTATION MULTI-CLÉS ---------------------------------------------------
-# BANSOS_API_KEYS = liste de clés séparées par des virgules (prioritaire sur
-# BANSOS_API_KEY, conservée pour compatibilité). Chaque requête part avec la
-# clé suivante (round-robin) ; en cas de clé saturée (429), invalide (401/403)
-# ou sans quota (402), l'appel bascule automatiquement sur la clé suivante.
-_raw_keys = os.getenv("BANSOS_API_KEYS", "") or BANSOS_API_KEY
-_seen_keys: set = set()
-API_KEYS: List[str] = []
-for _k in _raw_keys.split(","):
-    _k = _k.strip()
-    if _k and _k not in _seen_keys:
-        _seen_keys.add(_k)
-        API_KEYS.append(_k)
+FREEMODEL_API_KEY = os.getenv("FREEMODEL_API_KEY", "")
+# --- DEUX FOURNISSEURS, DEUX JEUX DE CLÉS -----------------------------------
+# Bansos (existant, inchangé) : BANSOS_API_KEYS / BANSOS_API_KEY
+# FreeModel (ajouté)          : FREEMODEL_API_KEYS / FREEMODEL_API_KEY
+# Les deux variables peuvent coexister dans l'environnement (ex. Vercel) :
+# chaque requête choisit son fournisseur via le paramètre `provider`
+# ("bansos" par défaut — comportement historique —, ou "freemodel").
+# La rotation (round-robin + failover) est propre à CHAQUE fournisseur :
+# les clés Bansos ne sont jamais envoyées à FreeModel, et inversement.
+def _parse_api_keys(primary: str, single: str) -> List[str]:
+    out: List[str] = []
+    seen: set = set()
+    for k in (primary or single or "").split(","):
+        k = k.strip()
+        if k and k not in seen:
+            seen.add(k)
+            out.append(k)
+    return out
+
+
+BANSOS_KEYS = _parse_api_keys(os.getenv("BANSOS_API_KEYS", ""), BANSOS_API_KEY)
+FREEMODEL_KEYS = _parse_api_keys(os.getenv("FREEMODEL_API_KEYS", ""), FREEMODEL_API_KEY)
+API_KEYS = BANSOS_KEYS  # alias de compatibilité : jeu Bansos (défaut historique)
 KEY_COOLDOWN_SECONDS = int(os.getenv("KEY_COOLDOWN_SECONDS", "60"))  # pause d'une clé limitée (429)
 KEY_QUOTA_COOLDOWN_SECONDS = int(os.getenv("KEY_QUOTA_COOLDOWN_SECONDS", "3600"))  # clé sans quota (402)
 BANSOS_BASE_URL = os.getenv("BANSOS_BASE_URL", "https://bansos.gratis/v1").rstrip("/")
+FREEMODEL_BASE_URL = os.getenv("FREEMODEL_BASE_URL", "https://freemodel.in/v1").rstrip("/")
 
 # --- MODE DÉCOUPE (chunked) -------------------------------------------------
 # Les gros contenus (plusieurs pages d'exercices) rendent la réponse upstream
@@ -74,13 +90,17 @@ CHUNK_UPSTREAM_TIMEOUT = float(os.getenv("CHUNK_UPSTREAM_TIMEOUT", "90"))  # tim
 CHUNK_MAX_RETRIES = int(os.getenv("CHUNK_MAX_RETRIES", "2"))       # retries par partie
 PART_MAX_TOKENS = int(os.getenv("PART_MAX_TOKENS", "2500"))        # longueur max d'une partie
 MERGE_MAX_TOKENS = int(os.getenv("MERGE_MAX_TOKENS", "3000"))      # longueur max de la fusion
+# Modèle par défaut Bansos (historique, inchangé) et défaut FreeModel
+# (plan gratuit, vision, rapide — vérifié en réel).
 DEFAULT_MODEL = os.getenv("DEFAULT_MODEL", "deepseek-v4.1-flash-1214")
+DEFAULT_FREEMODEL_MODEL = os.getenv("DEFAULT_FREEMODEL_MODEL", "deepseek-v4.1-flash-1017")
 MAX_IMAGES = int(os.getenv("MAX_IMAGES", "6"))  # nombre max d'images par message
 MAX_HISTORY_MESSAGES = int(os.getenv("MAX_HISTORY_MESSAGES", "20"))  # 10 allers-retours
 UPSTREAM_TIMEOUT = float(os.getenv("UPSTREAM_TIMEOUT", "120"))
 MAX_RETRIES = int(os.getenv("MAX_RETRIES", "4"))
 
-ALLOWED_MODELS = [
+# Modèles Bansos (liste historique du wrapper — inchangée).
+BANSOS_ALLOWED_MODELS = [
     "claude-fable-5.2",
     "claude-opus-5.5",
     "gpt-6.3-astra",
@@ -94,6 +114,88 @@ ALLOWED_MODELS = [
     "deepseek-v4.1-flash-1017",
     "deepseek-v4.1-flash-1214",
 ]
+
+# Catalogue FreeModel (statique, vérifié le 26/12/2026 — voir models_catalog.py) :
+# - FREEMODEL_ALLOWED_MODELS : les 31 modèles chat acceptés par la validation locale.
+#   Les modèles payants passent la validation puis FreeModel répond
+#   403 upgrade_required si la clé est sur le plan gratuit.
+# - FREEMODEL_VISION_MODELS : les 19 modèles qui ACCEPTENT des images en entrée
+#   (dont 5 du plan gratuit) — exposés via GET /api/models/images.
+# - FREE_PLAN_MODELS : les 6 modèles inclus dans le plan gratuit FreeModel.
+import sys as _sys  # noqa: E402
+_sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from models_catalog import (  # noqa: E402
+    ALLOWED_MODELS as FREEMODEL_ALLOWED_MODELS,
+    FREE_PLAN_MODELS,
+    MODEL_DETAILS as FREEMODEL_MODEL_DETAILS,
+    VISION_MODELS as FREEMODEL_VISION_MODELS,
+)
+
+# Alias historiques (défaut = Bansos, compatibilité avec l'ancien code/clients)
+ALLOWED_MODELS = BANSOS_ALLOWED_MODELS
+VISION_MODELS = FREEMODEL_VISION_MODELS
+MODEL_DETAILS = FREEMODEL_MODEL_DETAILS
+MODEL_BY_ID: Dict[str, Dict[str, Any]] = {m["id"]: m for m in FREEMODEL_MODEL_DETAILS}
+
+# Les deux fournisseurs côte à côte : mêmes routes, clés et modèles séparés.
+PROVIDERS_INFO: Dict[str, Dict[str, Any]] = {
+    "bansos": {
+        "label": "Bansos", "base_url": BANSOS_BASE_URL, "keys": BANSOS_KEYS,
+        "models": BANSOS_ALLOWED_MODELS, "default_model": DEFAULT_MODEL,
+        "key_env": "BANSOS_API_KEYS",
+    },
+    "freemodel": {
+        "label": "FreeModel", "base_url": FREEMODEL_BASE_URL, "keys": FREEMODEL_KEYS,
+        "models": FREEMODEL_ALLOWED_MODELS, "default_model": DEFAULT_FREEMODEL_MODEL,
+        "key_env": "FREEMODEL_API_KEYS",
+    },
+}
+PROVIDER_NAMES = tuple(PROVIDERS_INFO)
+
+
+def _provider_or_400(provider: str) -> Dict[str, Any]:
+    cfg = PROVIDERS_INFO.get(provider)
+    if cfg is None:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Fournisseur invalide '{provider}'. Valeurs acceptées : bansos, freemodel.",
+        )
+    return cfg
+
+
+def _resolve_model(model: Optional[str], provider: str) -> str:
+    """Modèle effectif : celui demandé, sinon le défaut DU FOURNISSEUR choisi."""
+    return model or PROVIDERS_INFO[provider]["default_model"]
+
+
+def _validate_model_provider(model: str, has_images: bool, provider: str = "bansos") -> None:
+    """400 si modèle inconnu pour ce fournisseur ; 400 clair si image jointe
+    à un modèle FreeModel sans vision (Bansos : comportement historique,
+    pas de restriction vision côté wrapper)."""
+    cfg = _provider_or_400(provider)
+    allowed = cfg["models"]
+    if model not in allowed:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Modèle invalide '{model}' pour {provider}. "
+                   f"Modèles valides : {', '.join(allowed)}",
+        )
+    if provider == "freemodel" and has_images and model not in FREEMODEL_VISION_MODELS:
+        free_vision = [m for m in FREE_PLAN_MODELS if m in FREEMODEL_VISION_MODELS]
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Le modèle '{model}' ne supporte pas les images. "
+                f"Modèles vision du plan gratuit : {', '.join(free_vision)}. "
+                f"Liste complète : GET /api/models/images"
+            ),
+        )
+
+
+def _validate_model_images(model: str, has_images: bool) -> None:
+    """Compatibilité : ancien helper, désormais limité au cas FreeModel."""
+    _validate_model_provider(model, has_images, "freemodel")
+
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -277,29 +379,48 @@ def clear_history(uid: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Appel vers l'API Bansos — ROTATION MULTI-CLÉS (round-robin + failover)
+# Appel vers FreeModel — ROTATION MULTI-CLÉS (round-robin + failover)
 # ---------------------------------------------------------------------------
-# - Round-robin : chaque requête démarre avec la clé suivante → débit réparti
-#   (N clés = ~N × 20 RPM au lieu de 20 RPM avec une seule clé).
-# - Failover : clé saturée (429 → cooldown court), invalide (401/403 → retirée),
-#   quota épuisé (402 → cooldown long) → l'appel continue avec la clé suivante.
-# - Erreurs transitoires (503 file saturée, timeout) → retries sur la même clé,
-#   puis clé suivante si la panne persiste.
+# - Round-robin : chaque requête démarre avec la clé suivante → charge répartie
+#   entre les clés (utile si une clé a son propre plafond/pauses dans le dashboard).
+# - Failover : clé saturée (429 → cooldown, durée = Retry-After si fourni),
+#   invalide (401 → retirée), en pause/scope (403 key_paused/insufficient_scope
+#   → retirée), quota épuisé (402 → cooldown long) → l'appel continue avec la
+#   clé suivante.
+# - 403 upgrade_required (modèle payant avec une clé du plan gratuit) : la clé
+#   n'est PAS tuée — erreur claire et immédiate à l'utilisateur.
+# - Erreurs transitoires (503 modèle indisponible, timeout) → retries sur la
+#   même clé, puis clé suivante si la panne persiste.
+# Note : chez FreeModel les limites du PLAN (30 RPM, 1M tokens/mois sur le plan
+# gratuit) sont au niveau du compte — plusieurs clés du même compte ne les
+# multiplient pas ; la rotation protège contre les clés mortes/plafonnées.
 
 _keys_state_lock = threading.Lock()
-_rr_index = 0                          # pointeur round-robin
-_key_cooldown: Dict[str, float] = {}   # clé → timestamp de fin de cooldown
-_key_dead: Dict[str, str] = {}         # clé → raison (401/403)
-_key_stats: Dict[str, Dict[str, Any]] = {}
+
+
+class _ProviderKeyState:
+    """État de rotation propre à UN fournisseur (pointeur RR, cooldowns, stats).
+    Bansos et FreeModel tournent chacun dans leur propre état."""
+
+    def __init__(self) -> None:
+        self.rr_index = 0
+        self.cooldown: Dict[str, float] = {}   # clé → timestamp de fin de cooldown
+        self.dead: Dict[str, str] = {}         # clé → raison (401/403)
+        self.stats: Dict[str, Dict[str, Any]] = {}
+
+
+_PROVIDER_STATES: Dict[str, _ProviderKeyState] = {
+    name: _ProviderKeyState() for name in PROVIDERS_INFO
+}
 
 
 def _mask_key(key: str) -> str:
     return f"{key[:8]}…{key[-4:]}" if len(key) > 14 else "clé"
 
 
-def _record_key_event(key: str, event: str, detail: str = "") -> None:
+def _record_key_event(state: _ProviderKeyState, key: str, event: str, detail: str = "") -> None:
     with _keys_state_lock:
-        st = _key_stats.setdefault(key, {
+        st = state.stats.setdefault(key, {
             "requests": 0, "success": 0, "failures": 0,
             "last_used": None, "last_error": "",
         })
@@ -313,54 +434,58 @@ def _record_key_event(key: str, event: str, detail: str = "") -> None:
             st["last_error"] = f"{event}: {detail}" if detail else event
 
 
-def _advance_rr(key: str) -> None:
-    global _rr_index
+def _advance_rr(state: _ProviderKeyState, keys: List[str], key: str) -> None:
     with _keys_state_lock:
-        if key in API_KEYS:
-            _rr_index = (API_KEYS.index(key) + 1) % len(API_KEYS)
+        if key in keys:
+            state.rr_index = (keys.index(key) + 1) % len(keys)
 
 
-def _set_cooldown(key: str, seconds: Optional[int] = None) -> None:
+def _set_cooldown(state: _ProviderKeyState, key: str, seconds: Optional[int] = None) -> None:
     with _keys_state_lock:
-        _key_cooldown[key] = time.time() + (
+        state.cooldown[key] = time.time() + (
             seconds if seconds is not None else KEY_COOLDOWN_SECONDS
         )
 
 
-def _mark_dead(key: str, reason: str) -> None:
+def _mark_dead(state: _ProviderKeyState, key: str, reason: str) -> None:
     with _keys_state_lock:
-        _key_dead[key] = reason
-        _key_cooldown.pop(key, None)
+        state.dead[key] = reason
+        state.cooldown.pop(key, None)
 
 
-def _ordered_candidates() -> List[str]:
+def _ordered_candidates(keys: List[str], state: _ProviderKeyState) -> List[str]:
     """Clés utilisables ordonnées round-robin. Les clés en cooldown passent en
     DERNIER (elles restent tentées si aucune clé saine n'est disponible)."""
     now = time.time()
     with _keys_state_lock:
         ready: List[str] = []
         cooling: List[str] = []
-        for i in range(len(API_KEYS)):
-            k = API_KEYS[(_rr_index + i) % len(API_KEYS)]
-            if k in _key_dead:
+        if not keys:
+            return []
+        for i in range(len(keys)):
+            k = keys[(state.rr_index + i) % len(keys)]
+            if k in state.dead:
                 continue
-            (cooling if _key_cooldown.get(k, 0) > now else ready).append(k)
+            (cooling if state.cooldown.get(k, 0) > now else ready).append(k)
         return ready + cooling
 
 
-def keys_status() -> Dict[str, Any]:
-    """État de chaque clé (clés masquées) — exposé via GET /api/keys."""
+def _provider_keys_status(provider: str) -> Dict[str, Any]:
+    """État des clés d'UN fournisseur (clés masquées)."""
+    cfg = PROVIDERS_INFO[provider]
+    state = _PROVIDER_STATES[provider]
+    keys = cfg["keys"]
     now = time.time()
     with _keys_state_lock:
-        keys = []
-        for k in API_KEYS:
-            st = _key_stats.get(k, {})
-            cd = _key_cooldown.get(k, 0)
-            keys.append({
+        out_keys = []
+        for k in keys:
+            st = state.stats.get(k, {})
+            cd = state.cooldown.get(k, 0)
+            out_keys.append({
                 "key": _mask_key(k),
-                "status": "dead" if k in _key_dead
+                "status": "dead" if k in state.dead
                           else ("cooldown" if cd > now else "active"),
-                "reason": _key_dead.get(k) or "",
+                "reason": state.dead.get(k) or "",
                 "cooldown_seconds_left": max(0, int(cd - now)) if cd > now else 0,
                 "requests": st.get("requests", 0),
                 "success": st.get("success", 0),
@@ -368,26 +493,55 @@ def keys_status() -> Dict[str, Any]:
                 "last_error": st.get("last_error", ""),
             })
         return {
+            "provider": provider,
+            "base_url": cfg["base_url"],
             "rotation": "round-robin + failover",
-            "count": len(API_KEYS),
-            "active": sum(1 for x in keys if x["status"] == "active"),
-            "cooldown": sum(1 for x in keys if x["status"] == "cooldown"),
-            "dead": sum(1 for x in keys if x["status"] == "dead"),
+            "count": len(keys),
+            "active": sum(1 for x in out_keys if x["status"] == "active"),
+            "cooldown": sum(1 for x in out_keys if x["status"] == "cooldown"),
+            "dead": sum(1 for x in out_keys if x["status"] == "dead"),
             "cooldown_seconds": KEY_COOLDOWN_SECONDS,
-            "keys": keys,
+            "keys": out_keys,
         }
 
 
-async def call_bansos(model: str, messages: List[Dict[str, Any]],
-                      temperature: float = 0.7,
-                      max_tokens: Optional[int] = None,
-                      timeout: Optional[float] = None,
-                      retries: Optional[int] = None) -> Dict[str, Any]:
-    if not API_KEYS:
+def keys_status(provider: str = "bansos") -> Dict[str, Any]:
+    """État des clés d'un fournisseur (défaut : bansos, compatibilité historique)."""
+    return _provider_keys_status(provider)
+
+
+def keys_status_all() -> Dict[str, Any]:
+    """Vue combinée : champs historiques (= Bansos, pour les anciens clients)
+    + bloc `providers` avec le détail des deux fournisseurs."""
+    providers = {name: _provider_keys_status(name) for name in PROVIDERS_INFO}
+    combined = dict(providers["bansos"])
+    combined["providers"] = providers
+    return combined
+
+
+async def call_upstream(provider: str, model: str, messages: List[Dict[str, Any]],
+                        temperature: float = 0.7,
+                        max_tokens: Optional[int] = None,
+                        timeout: Optional[float] = None,
+                        retries: Optional[int] = None) -> Dict[str, Any]:
+    """Appel chat chez le fournisseur choisi, avec SA rotation de clés.
+
+    - provider="bansos"    : comportement historique (clés BANSOS_*, 401/403
+                             → clé retirée, 402 → longue pause, 429 → pause).
+    - provider="freemodel" : mêmes principes sur les clés FREEMODEL_*,
+                             plus Retry-After respecté et 403 upgrade_required
+                             (modèle payant) qui ne pénalise pas la clé.
+    """
+    cfg = _provider_or_400(provider)
+    keys = cfg["keys"]
+    state = _PROVIDER_STATES[provider]
+    label = cfg["label"]
+    if not keys:
         raise HTTPException(
             status_code=500,
-            detail="Aucune clé API configurée. Ajoutez BANSOS_API_KEYS (clés séparées par des "
-                   "virgules) dans .env (local) ou dans les variables d'environnement (Vercel).",
+            detail=f"Aucune clé API {label} configurée. Ajoutez {cfg['key_env']} "
+                   f"(clés séparées par des virgules) dans .env (local) ou dans "
+                   f"les variables d'environnement (Vercel).",
         )
     payload: Dict[str, Any] = {
         "model": model,
@@ -397,7 +551,7 @@ async def call_bansos(model: str, messages: List[Dict[str, Any]],
     if max_tokens:
         payload["max_tokens"] = max_tokens
 
-    url = f"{BANSOS_BASE_URL}/chat/completions"
+    url = f"{cfg['base_url']}/chat/completions"
     eff_timeout = float(timeout) if timeout else UPSTREAM_TIMEOUT
     eff_retries = int(retries) if retries else MAX_RETRIES
     last_error: Optional[str] = None
@@ -406,12 +560,12 @@ async def call_bansos(model: str, messages: List[Dict[str, Any]],
 
     async with httpx.AsyncClient(timeout=eff_timeout) as client:
         for round_no in range(2):  # 2e passe uniquement si tout a été rate-limité
-            candidates = _ordered_candidates()
+            candidates = _ordered_candidates(keys, state)
             if not candidates:
                 raise HTTPException(
                     status_code=502,
-                    detail="Aucune clé API disponible (toutes rejetées : invalides). "
-                           "Mettez à jour BANSOS_API_KEYS puis redéployez.",
+                    detail=f"Aucune clé API {label} disponible (toutes rejetées : invalides). "
+                           f"Mettez à jour {cfg['key_env']} puis redéployez.",
                 )
             for key in candidates:
                 headers = {
@@ -423,36 +577,50 @@ async def call_bansos(model: str, messages: List[Dict[str, Any]],
                     try:
                         resp = await client.post(url, headers=headers, json=payload)
                         if resp.status_code == 200:
-                            _record_key_event(key, "success")
-                            _advance_rr(key)
+                            _record_key_event(state, key, "success")
+                            _advance_rr(state, keys, key)
                             return resp.json()
                         try:
                             detail = resp.json()
                         except Exception:
                             detail = resp.text[:500]
-                        # Clé invalide/bannie → retirée définitivement, clé suivante
+                        err_obj = detail.get("error") if isinstance(detail, dict) else None
+                        err_code = str(err_obj.get("code") or "") if isinstance(err_obj, dict) else ""
+                        err_msg = str(err_obj.get("message") or detail) if isinstance(err_obj, dict) else str(detail)
+                        # FreeModel uniquement : modèle payant avec une clé gratuite
+                        # (403 upgrade_required) → la clé n'est PAS en cause.
+                        if provider == "freemodel" and resp.status_code == 403 and err_code == "upgrade_required":
+                            _record_key_event(state, key, "plan_error", err_code)
+                            raise HTTPException(
+                                status_code=403,
+                                detail=f"Modèle payant chez FreeModel — plan insuffisant "
+                                       f"pour cette clé. {err_msg[:400]}",
+                            )
+                        # Clé invalide/bannie/en pause → retirée définitivement, clé suivante
                         if resp.status_code in (401, 403):
-                            _mark_dead(key, f"HTTP {resp.status_code}")
-                            _record_key_event(key, "auth", f"HTTP {resp.status_code}")
-                            last_error = f"HTTP {resp.status_code}: {str(detail)[:300]}"
+                            reason = f"HTTP {resp.status_code} {err_code}".strip()
+                            _mark_dead(state, key, reason)
+                            _record_key_event(state, key, "auth", reason)
+                            last_error = f"{reason}: {str(detail)[:300]}"
                             only_rate_limited = False
                             break
                         # Quota épuisé → longue pause pour cette clé, clé suivante
                         if resp.status_code == 402:
-                            _set_cooldown(key, KEY_QUOTA_COOLDOWN_SECONDS)
-                            _record_key_event(key, "quota", "HTTP 402")
-                            last_error = f"HTTP 402 (quota épuisé): {str(detail)[:300]}"
+                            _set_cooldown(state, key, KEY_QUOTA_COOLDOWN_SECONDS)
+                            _record_key_event(state, key, "quota", f"HTTP 402 {err_code}".strip())
+                            last_error = f"HTTP 402 (quota épuisé {err_code}): {str(detail)[:300]}"
                             only_rate_limited = False
                             break
-                        # Rate limit → cooldown court puis CLÉ SUIVANTE immédiatement
+                        # Rate limit → cooldown (Retry-After si fourni) puis CLÉ SUIVANTE
                         if resp.status_code == 429:
-                            _set_cooldown(key)
-                            _record_key_event(key, "rate_limit", "HTTP 429")
+                            _retry_after = resp.headers.get("Retry-After", "")
+                            _set_cooldown(state, key, int(_retry_after) if _retry_after.isdigit() else None)
+                            _record_key_event(state, key, "rate_limit", "HTTP 429")
                             last_error = f"HTTP 429 (rate limit): {str(detail)[:300]}"
                             break
-                        # Erreurs transitoires (file saturée, 5xx) → retry même clé
+                        # Erreurs transitoires (file saturée, modèle indispo, 5xx) → retry même clé
                         if resp.status_code in (500, 502, 503, 504):
-                            _record_key_event(key, "transient", f"HTTP {resp.status_code}")
+                            _record_key_event(state, key, "transient", f"HTTP {resp.status_code}")
                             last_error = f"HTTP {resp.status_code}: {str(detail)[:300]}"
                             only_rate_limited = False
                             if attempt < eff_retries:
@@ -461,13 +629,19 @@ async def call_bansos(model: str, messages: List[Dict[str, Any]],
                                 continue
                             break  # clé suivante
                         # Erreur non transitoire (400, 404…) : la requête est en cause
+                        if provider == "freemodel" and resp.status_code == 404 and err_code == "model_not_found":
+                            raise HTTPException(
+                                status_code=404,
+                                detail=f"Modèle '{model}' introuvable chez FreeModel. "
+                                       f"Liste des modèles valides : GET /api/models?provider=freemodel",
+                            )
                         raise HTTPException(status_code=resp.status_code,
-                                            detail=f"Erreur Bansos: {detail}")
+                                            detail=f"Erreur {label}: {detail}")
                     except HTTPException:
                         raise
                     except httpx.TimeoutException:
-                        _record_key_event(key, "timeout", "timeout")
-                        last_error = "Timeout vers Bansos (réponse trop lente)"
+                        _record_key_event(state, key, "timeout", "timeout")
+                        last_error = f"Timeout vers {label} (réponse trop lente)"
                         only_rate_limited = False
                         if attempt < eff_retries:
                             await _sleep(backoff)
@@ -475,7 +649,7 @@ async def call_bansos(model: str, messages: List[Dict[str, Any]],
                             continue
                         break  # clé suivante
                     except Exception as e:
-                        _record_key_event(key, "network", str(e)[:120])
+                        _record_key_event(state, key, "network", str(e)[:120])
                         last_error = str(e)
                         only_rate_limited = False
                         if attempt < eff_retries:
@@ -490,10 +664,21 @@ async def call_bansos(model: str, messages: List[Dict[str, Any]],
 
     raise HTTPException(
         status_code=429 if only_rate_limited else 502,
-        detail=(f"Bansos rate limit atteint sur {len(API_KEYS)} clé(s). Attendez quelques secondes."
+        detail=(f"{label} rate limit atteint sur {len(keys)} clé(s). Attendez quelques secondes."
                 if only_rate_limited else
-                f"Échec Bansos après rotation sur {len(candidates)} clé(s). {last_error}"),
+                f"Échec {label} après rotation sur {len(candidates)} clé(s). {last_error}"),
     )
+
+
+async def call_bansos(model: str, messages: List[Dict[str, Any]], **kwargs) -> Dict[str, Any]:
+    """Compatibilité : appel Bansos (clés BANSOS_*)."""
+    return await call_upstream("bansos", model, messages, **kwargs)
+
+
+async def call_freemodel(model: str, messages: List[Dict[str, Any]], **kwargs) -> Dict[str, Any]:
+    """Appel FreeModel (clés FREEMODEL_*)."""
+    return await call_upstream("freemodel", model, messages, **kwargs)
+
 
 
 async def _sleep(seconds: float) -> None:
@@ -506,9 +691,11 @@ async def _sleep(seconds: float) -> None:
 # ---------------------------------------------------------------------------
 
 app = FastAPI(
-    title="Bansos API Wrapper",
-    description="API REST (GET) pour Bansos — prompt seul ou prompt + image, conversation continue par uid.",
-    version="1.0.0",
+    title="Bansos API Wrapper (Bansos + FreeModel)",
+    description="API REST (GET) multi-fournisseurs — Bansos (défaut) ou FreeModel via "
+                "provider=freemodel : prompt seul ou prompt + images (modèles vision), "
+                "conversation continue par uid, rotation multi-clés par fournisseur.",
+    version="2.1.0",
 )
 
 app.add_middleware(
@@ -523,81 +710,171 @@ app.add_middleware(
 @app.get("/")
 def root():
     return {
-        "name": "Bansos API Wrapper",
-        "version": "1.0.0",
+        "name": "Bansos API Wrapper (Bansos + FreeModel)",
+        "version": "2.1.0",
+        "providers": {
+            "bansos": {
+                "base_url": BANSOS_BASE_URL, "default_model": DEFAULT_MODEL,
+                "models_count": len(BANSOS_ALLOWED_MODELS), "api_keys": len(BANSOS_KEYS),
+            },
+            "freemodel": {
+                "base_url": FREEMODEL_BASE_URL, "default_model": DEFAULT_FREEMODEL_MODEL,
+                "models_count": len(FREEMODEL_ALLOWED_MODELS),
+                "vision_models_count": len(FREEMODEL_VISION_MODELS),
+                "free_plan_models": FREE_PLAN_MODELS, "api_keys": len(FREEMODEL_KEYS),
+            },
+        },
+        # Compatibilité : champs historiques = fournisseur par défaut (Bansos)
         "base_url": BANSOS_BASE_URL,
         "default_model": DEFAULT_MODEL,
-        "models_count": len(ALLOWED_MODELS),
+        "models_count": len(BANSOS_ALLOWED_MODELS),
         "storage": storage_backend(),
-        "api_keys": len(API_KEYS),
+        "api_keys": len(BANSOS_KEYS),
         "endpoints": {
-            "prompt_seul": "GET /api/bansos?chat=Bonjour&model=gpt-6.2-sol&uid=123",
-            "prompt_image": "GET /api/bansos?chat=Décrivez cette photo&model=gpt-6.2-sol&image_url=URL_IMAGE&uid=123",
-        "multi_images_decoupees": "POST /api/bansos/chunked {chat, model, uid, images:[URL1, URL2]} — une réponse par image puis recombinaison (flux NDJSON)",
-            "liste_modeles": "GET /api/models",
+            "prompt_seul": "GET /api/bansos?chat=Bonjour&model=deepseek-v4.1-flash-1214&uid=123",
+            "prompt_freemodel": "GET /api/freemodel?chat=Bonjour&model=deepseek-v4.1-flash-1017&uid=123 (ou /api/bansos?provider=freemodel&...)",
+            "prompt_image": "GET /api/bansos?chat=Décrivez cette photo&model=deepseek-v4.1-flash-1017&image_url=URL_IMAGE&uid=123 (provider=freemodel pour les modèles vision FreeModel)",
+        "multi_images_decoupees": "POST /api/bansos/chunked {provider, chat, model, uid, images:[URL1, URL2]} — une réponse par image puis recombinaison (flux NDJSON)",
+            "liste_modeles": "GET /api/models (défaut bansos) ; ?provider=freemodel ; ?provider=all",
+            "modeles_images": "GET /api/models/images (modèles vision FreeModel — répondent aux images)",
             "historique": "GET /api/bansos/history?uid=123",
             "effacer": "DELETE /api/bansos?uid=123",
             "sante": "GET /api/health",
+            "cles": "GET /api/keys (les deux fournisseurs) ; ?provider=bansos|freemodel",
             "docs": "GET /docs",
         },
     }
 
-
 @app.get("/api/health")
 def health():
-    ks = keys_status()
+    bs = _provider_keys_status("bansos")
+    fs = _provider_keys_status("freemodel")
     return {
         "status": "ok",
         "time": datetime.now(timezone.utc).isoformat(),
         "storage": storage_backend(),
         "api_keys": {
-            "count": ks["count"],
-            "active": ks["active"],
-            "cooldown": ks["cooldown"],
-            "dead": ks["dead"],
-            "rotation": ks["rotation"],
+            # Compatibilité : champs historiques = Bansos (fournisseur par défaut)
+            "count": bs["count"], "active": bs["active"],
+            "cooldown": bs["cooldown"], "dead": bs["dead"], "rotation": bs["rotation"],
+            "providers": {
+                name: {"count": x["count"], "active": x["active"],
+                       "cooldown": x["cooldown"], "dead": x["dead"]}
+                for name, x in (("bansos", bs), ("freemodel", fs))
+            },
         },
     }
 
-
 @app.get("/api/keys")
-def api_keys():
-    """État de la rotation des clés API (clés masquées : début…fin)."""
-    return keys_status()
+def api_keys(provider: Optional[str] = Query(None, pattern="^(bansos|freemodel|all)$",
+                                             description="bansos, freemodel ou all (défaut : vue combinée, historique Bansos au top-level)")):
+    """État de la rotation des clés (clés masquées) — par fournisseur ou combiné."""
+    if provider in PROVIDERS_INFO:
+        return _provider_keys_status(provider)
+    return keys_status_all()
+
+async def _models_for_provider(provider: str, live: bool) -> Dict[str, Any]:
+    cfg = PROVIDERS_INFO[provider]
+    if live:
+        candidates = _ordered_candidates(cfg["keys"], _PROVIDER_STATES[provider])
+        if candidates:
+            try:
+                async with httpx.AsyncClient(timeout=15) as client:
+                    r = await client.get(
+                        f"{cfg['base_url']}/models",
+                        headers={"Authorization": f"Bearer {candidates[0]}"},
+                    )
+                    if r.status_code == 200:
+                        raw_all = r.json().get("data", [])
+                        if provider == "freemodel":
+                            raw = [m for m in raw_all if m.get("type", "chat") == "chat"]
+                            details = []
+                            for m in raw:
+                                pp = m.get("pricing") or {}
+                                details.append({
+                                    "id": m.get("id"),
+                                    "vision": bool(m.get("supports_vision")),
+                                    "context_window": m.get("context_window") or None,
+                                    "free_plan": m.get("id") in FREE_PLAN_MODELS,
+                                    "pricing_per_1m": {
+                                        "input": round(pp.get("input_per_1k", 0) * 1000, 6),
+                                        "output": round(pp.get("output_per_1k", 0) * 1000, 6),
+                                    },
+                                })
+                            return {
+                                "provider": provider,
+                                "source": "live (FreeModel, modèles accessibles avec vos clés)",
+                                "count": len(details),
+                                "models": [d["id"] for d in details],
+                                "details": details,
+                                "vision_models": [d["id"] for d in details if d["vision"]],
+                                "free_plan_models": FREE_PLAN_MODELS,
+                                "default_model": DEFAULT_FREEMODEL_MODEL,
+                            }
+                        live_ids = [m["id"] for m in raw_all]
+                        return {
+                            "provider": provider, "source": "live",
+                            "count": len(live_ids), "models": live_ids,
+                            "default_model": cfg["default_model"],
+                        }
+            except Exception:
+                pass
+    if provider == "freemodel":
+        return {
+            "provider": provider,
+            "source": "static (catalogue FreeModel vérifié le 26/12/2026)",
+            "count": len(FREEMODEL_ALLOWED_MODELS),
+            "models": FREEMODEL_ALLOWED_MODELS,
+            "details": FREEMODEL_MODEL_DETAILS,
+            "vision_models": FREEMODEL_VISION_MODELS,
+            "free_plan_models": FREE_PLAN_MODELS,
+            "default_model": DEFAULT_FREEMODEL_MODEL,
+        }
+    return {
+        "provider": provider,
+        "source": "static (vérifié le 24/12/2026)",
+        "count": len(BANSOS_ALLOWED_MODELS),
+        "models": BANSOS_ALLOWED_MODELS,
+        "default_model": DEFAULT_MODEL,
+    }
 
 
 @app.get("/api/models")
-async def list_models(live: bool = Query(False, description="Interroger Bansos en direct")):
-    if live:
-        try:
-            async with httpx.AsyncClient(timeout=15) as client:
-                r = await client.get(
-                    f"{BANSOS_BASE_URL}/models",
-                    headers={"Authorization": f"Bearer {BANSOS_API_KEY}"},
-                )
-                if r.status_code == 200:
-                    data = r.json()
-                    live_ids = [m["id"] for m in data.get("data", [])]
-                    return {
-                        "source": "live",
-                        "count": len(live_ids),
-                        "models": live_ids,
-                        "default_model": DEFAULT_MODEL,
-                    }
-        except Exception:
-            pass
+async def list_models(provider: str = Query("bansos", pattern="^(bansos|freemodel|all)$",
+                                            description="Fournisseur : bansos (défaut), freemodel ou all"),
+                      live: bool = Query(False, description="Interroger le fournisseur en direct")):
+    if provider == "all":
+        b = await _models_for_provider("bansos", live)
+        f = await _models_for_provider("freemodel", live)
+        return {"provider": "all", "providers": {"bansos": b, "freemodel": f},
+                "default_model": DEFAULT_MODEL}
+    return await _models_for_provider(provider, live)
+
+@app.get("/api/models/images")
+def list_image_models():
+    """Modèles FreeModel qui RÉPONDENT AUX IMAGES (vision : image en entrée).
+
+    FreeModel ne propose pas de modèle de génération d'image dans son
+    catalogue chat : ces modèles analysent une image jointe (image_url)
+    et y répondent en texte. Le plan gratuit en inclut 5.
+    """
     return {
-        "source": "static (vérifié le 24/12/2026)",
-        "count": len(ALLOWED_MODELS),
-        "models": ALLOWED_MODELS,
-        "default_model": DEFAULT_MODEL,
+        "provider": "freemodel",
+        "count": len(VISION_MODELS),
+        "models": VISION_MODELS,
+        "free_plan_models": [m for m in FREE_PLAN_MODELS if m in VISION_MODELS],
+        "details": [d for d in MODEL_DETAILS if d["vision"]],
+        "note": "Joignez une image via image_url (GET) ou images (POST) avec "
+                "l'un de ces modèles. Un modèle sans vision renvoie HTTP 400.",
     }
 
 
 @app.get("/api/bansos")
 async def bansos_get(
     chat: str = Query(..., description="Votre prompt / message", min_length=1),
-    model: str = Query(DEFAULT_MODEL, description="Modèle à utiliser"),
+    model: Optional[str] = Query(None, description="Modèle à utiliser (défaut : selon fournisseur)"),
+    provider: str = Query("bansos", pattern="^(bansos|freemodel)$",
+                          description="Fournisseur : bansos (défaut) ou freemodel"),
     uid: str = Query("default", description="Identifiant de conversation (continuité)"),
     image_url: Optional[List[str]] = Query(None, description="URL(s) d'image (optionnel — répétable pour plusieurs images : &image_url=A&image_url=B)"),
     temperature: float = Query(0.7, ge=0.0, le=2.0),
@@ -607,25 +884,28 @@ async def bansos_get(
     Route principale (GET).
 
     Exemples :
-      /api/bansos?chat=Bonjour comment ça va ?&model=gpt-6.2-sol&uid=123
-      /api/bansos?chat=Décrivez cette photo&model=gpt-6.2-sol&image_url=https://...&uid=123
-      /api/bansos?chat=Compare ces deux pages d'exercices&model=gpt-6.2-sol&image_url=https://.../page1.jpg&image_url=https://.../page2.jpg&uid=123
+      /api/bansos?chat=Bonjour comment ça va ?&model=deepseek-v4.1-flash-1214&uid=123
+      /api/bansos?provider=freemodel&chat=Bonjour&model=deepseek-v4.1-flash-1017&uid=123
+      /api/bansos?chat=Décrivez cette photo&model=deepseek-v4.1-flash-1017&image_url=https://...&uid=123
+      /api/bansos?chat=Compare ces deux pages d'exercices&model=claude-haiku-5.5&image_url=https://.../page1.jpg&image_url=https://.../page2.jpg&uid=123
     """
-    if model not in ALLOWED_MODELS:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Modèle invalide '{model}'. Modèles valides : {', '.join(ALLOWED_MODELS)}",
-        )
     if not chat or not chat.strip():
         raise HTTPException(status_code=400, detail="Paramètre 'chat' vide.")
 
     uid = (uid or "default").strip()[:100] or "default"
 
-    history = get_history(uid)
-
     # Construire le message utilisateur (texte seul ou texte + N images).
     # URLs http(s) et data:URL (base64) acceptées — format vision OpenAI.
     imgs = [u.strip() for u in (image_url or []) if u and u.strip()][:MAX_IMAGES]
+
+    # Modèle effectif (défaut propre au fournisseur) + validation :
+    # - les deux fournisseurs : modèle présent dans LEUR catalogue
+    # - FreeModel uniquement : image jointe à un modèle sans vision → 400 clair
+    #   (liste des modèles image : GET /api/models/images)
+    model = _resolve_model(model, provider)
+    _validate_model_provider(model, bool(imgs), provider)
+
+    history = get_history(uid)
     if imgs:
         user_content: Any = [{"type": "text", "text": chat}]
         for u in imgs:
@@ -636,18 +916,19 @@ async def bansos_get(
     user_msg = {"role": "user", "content": user_content}
     messages = history + [user_msg]
 
-    result = await call_bansos(model, messages, temperature=temperature, max_tokens=max_tokens)
+    result = await call_upstream(provider, model, messages, temperature=temperature, max_tokens=max_tokens)
 
     try:
         reply = result["choices"][0]["message"]["content"]
     except Exception:
-        raise HTTPException(status_code=502, detail=f"Réponse inattendue de Bansos: {str(result)[:500]}")
+        raise HTTPException(status_code=502, detail=f"Réponse inattendue de FreeModel: {str(result)[:500]}")
 
     assistant_msg = {"role": "assistant", "content": reply}
     turns = append_history(uid, user_msg, assistant_msg)
 
     return {
         "success": True,
+        "provider": provider,
         "uid": uid,
         "model": model,
         "reply": reply,
@@ -660,6 +941,7 @@ async def bansos_get(
 
 
 @app.get("/api/bansos/history")
+@app.get("/api/freemodel/history")
 def bansos_history(uid: str = Query("default")):
     hist = get_history(uid)
     # Version lisible pour l'utilisateur
@@ -679,6 +961,7 @@ def bansos_history(uid: str = Query("default")):
 
 
 @app.delete("/api/bansos")
+@app.delete("/api/freemodel")
 def bansos_delete(uid: str = Query("default")):
     existed = clear_history(uid)
     return {"success": True, "uid": uid, "cleared": existed}
@@ -688,7 +971,8 @@ def bansos_delete(uid: str = Query("default")):
 
 class BansosPostBody(BaseModel):
     chat: str
-    model: str = DEFAULT_MODEL
+    provider: str = "bansos"  # "bansos" (défaut, historique) ou "freemodel"
+    model: Optional[str] = None  # défaut selon le fournisseur si absent
     uid: str = "default"
     image_url: Optional[str] = None        # compat : une seule image
     images: Optional[List[str]] = None     # multi-images (http(s) ou data:URL)
@@ -705,6 +989,7 @@ async def bansos_post(body: BansosPostBody):
     return await bansos_get(
         chat=body.chat,
         model=body.model,
+        provider=body.provider,
         uid=body.uid,
         image_url=imgs or None,
         temperature=body.temperature,
@@ -736,17 +1021,13 @@ def _ndjson(obj: Dict[str, Any]) -> str:
 
 @app.post("/api/bansos/chunked")
 async def bansos_chunked(body: BansosPostBody):
-    if body.model not in ALLOWED_MODELS:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Modèle invalide '{body.model}'. Modèles valides : {', '.join(ALLOWED_MODELS)}",
-        )
     if not body.chat or not body.chat.strip():
         raise HTTPException(status_code=400, detail="Paramètre 'chat' vide.")
-    if not API_KEYS:
+    cfg = _provider_or_400(body.provider)
+    if not cfg["keys"]:
         raise HTTPException(
             status_code=500,
-            detail="Aucune clé API configurée (BANSOS_API_KEYS).",
+            detail=f"Aucune clé API {cfg['label']} configurée ({cfg['key_env']}).",
         )
 
     uid = (body.uid or "default").strip()[:100] or "default"
@@ -754,6 +1035,9 @@ async def bansos_chunked(body: BansosPostBody):
     if body.image_url and body.image_url.strip() and body.image_url not in imgs:
         imgs.insert(0, body.image_url)
     imgs = imgs[:MAX_IMAGES]
+
+    model = _resolve_model(body.model, body.provider)
+    _validate_model_provider(model, bool(imgs), body.provider)
     chat = body.chat.strip()
 
     async def event_stream():
@@ -778,7 +1062,7 @@ async def bansos_chunked(body: BansosPostBody):
             strategy = "single"
         n = len(parts)
         await queue.put({
-            "type": "meta", "parts": n, "strategy": strategy,
+            "type": "meta", "provider": body.provider, "parts": n, "strategy": strategy,
             "images_count": len(imgs), "concurrency": max(1, CHUNK_CONCURRENCY),
         })
 
@@ -793,8 +1077,7 @@ async def bansos_chunked(body: BansosPostBody):
                 if p["image"]:
                     content.append({"type": "image_url", "image_url": {"url": p["image"]}})
                 try:
-                    r = await call_bansos(
-                        body.model,
+                    r = await call_upstream(body.provider, model,
                         [{"role": "user", "content": content}],
                         temperature=body.temperature,
                         max_tokens=body.max_tokens or PART_MAX_TOKENS,
@@ -830,8 +1113,7 @@ async def bansos_chunked(body: BansosPostBody):
                     if r:
                         merge_prompt += f"--- Réponse partielle {i + 1} ---\n{r}\n\n"
                 try:
-                    rm = await call_bansos(
-                        body.model,
+                    rm = await call_upstream(body.provider, model,
                         [{"role": "user", "content": merge_prompt}],
                         temperature=0.3,
                         max_tokens=body.max_tokens or MERGE_MAX_TOKENS,
@@ -863,7 +1145,7 @@ async def bansos_chunked(body: BansosPostBody):
                     "total_tokens": sum((u or {}).get("total_tokens", 0) for u in usages),
                 }
                 await queue.put({
-                    "type": "merged", "reply": merged, "merge_used": merge_used,
+                    "type": "merged", "provider": body.provider, "reply": merged, "merge_used": merge_used,
                     "parts_ok": len(good), "parts_total": n,
                     "uid": uid, "history_turns": turns, "usage": summed,
                 })
@@ -883,6 +1165,35 @@ async def bansos_chunked(body: BansosPostBody):
         media_type="application/x-ndjson",
         headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
     )
+
+
+# --- Alias explicites FreeModel : mêmes routes, fournisseur fixé -------------
+# Équivalent à /api/bansos?provider=freemodel (historique uid partagé).
+
+@app.get("/api/freemodel")
+async def freemodel_get(
+    chat: str = Query(..., description="Votre prompt / message", min_length=1),
+    model: Optional[str] = Query(None, description="Modèle FreeModel (défaut : deepseek-v4.1-flash-1017)"),
+    uid: str = Query("default", description="Identifiant de conversation (continuité)"),
+    image_url: Optional[List[str]] = Query(None, description="URL(s) d'image — modèles vision uniquement"),
+    temperature: float = Query(0.7, ge=0.0, le=2.0),
+    max_tokens: Optional[int] = Query(None, ge=1, le=8192),
+):
+    return await bansos_get(chat=chat, model=model, uid=uid, image_url=image_url,
+                            temperature=temperature, max_tokens=max_tokens,
+                            provider="freemodel")
+
+
+@app.post("/api/freemodel")
+async def freemodel_post(body: BansosPostBody):
+    body.provider = "freemodel"
+    return await bansos_post(body)
+
+
+@app.post("/api/freemodel/chunked")
+async def freemodel_chunked(body: BansosPostBody):
+    body.provider = "freemodel"
+    return await bansos_chunked(body)
 
 
 @app.exception_handler(HTTPException)
